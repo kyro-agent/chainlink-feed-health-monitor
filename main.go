@@ -1,0 +1,316 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"math/big"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/ethereum/go-ethereum"
+	"github.com/ethereum/go-ethereum/accounts/abi"
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/ethclient"
+	"github.com/fatih/color"
+)
+
+// Feed represents a Chainlink price feed to monitor
+type Feed struct {
+	Chain       string
+	Name        string
+	Address     string
+	RPCEndpoint string
+}
+
+// FeedHealth represents the health status of a feed
+type FeedHealth struct {
+	Feed        Feed
+	RoundID     *big.Int
+	Answer      *big.Int
+	Decimals    uint8
+	UpdatedAt   time.Time
+	Staleness   time.Duration
+	Status      string // OK, WARN, FAIL
+	Description string
+	Error       error
+}
+
+// AggregatorV3Interface ABI
+const aggregatorV3InterfaceABI = `[
+	{
+		"inputs": [],
+		"name": "decimals",
+		"outputs": [{"internalType": "uint8", "name": "", "type": "uint8"}],
+		"stateMutability": "view",
+		"type": "function"
+	},
+	{
+		"inputs": [],
+		"name": "description",
+		"outputs": [{"internalType": "string", "name": "", "type": "string"}],
+		"stateMutability": "view",
+		"type": "function"
+	},
+	{
+		"inputs": [],
+		"name": "latestRoundData",
+		"outputs": [
+			{"internalType": "uint80", "name": "roundId", "type": "uint80"},
+			{"internalType": "int256", "name": "answer", "type": "int256"},
+			{"internalType": "uint256", "name": "startedAt", "type": "uint256"},
+			{"internalType": "uint256", "name": "updatedAt", "type": "uint256"},
+			{"internalType": "uint80", "name": "answeredInRound", "type": "uint80"}
+		],
+		"stateMutability": "view",
+		"type": "function"
+	}
+]`
+
+// Staleness thresholds
+const (
+	OKThreshold   = 10 * time.Minute
+	WARNThreshold = 30 * time.Minute
+)
+
+// Feeds to monitor
+var feeds = []Feed{
+	{
+		Chain:       "Base",
+		Name:        "ETH/USD",
+		Address:     "0x71041dddad3595F9CEd3DcCFBe3D1F4b0a16Bb70",
+		RPCEndpoint: "https://mainnet.base.org",
+	},
+	{
+		Chain:       "Base",
+		Name:        "BTC/USD",
+		Address:     "0x64c911996D3c6aC71f9b455B1E8E7266BcbD848F",
+		RPCEndpoint: "https://mainnet.base.org",
+	},
+	{
+		Chain:       "Ethereum",
+		Name:        "ETH/USD",
+		Address:     "0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419",
+		RPCEndpoint: "https://eth.llamarpc.com",
+	},
+}
+
+func main() {
+	fmt.Println("=== Chainlink Feed Health Monitor ===")
+	fmt.Printf("Monitoring %d feeds across %d chains\n\n", len(feeds), 2)
+
+	results := make([]FeedHealth, 0, len(feeds))
+	hasFailures := false
+
+	for _, feed := range feeds {
+		health := checkFeedHealth(feed)
+		results = append(results, health)
+		
+		if health.Status == "FAIL" {
+			hasFailures = true
+		}
+	}
+
+	// Print results table
+	printHealthTable(results)
+
+	// Exit with error code if any failures
+	if hasFailures {
+		os.Exit(1)
+	}
+}
+
+func checkFeedHealth(feed Feed) FeedHealth {
+	health := FeedHealth{Feed: feed}
+
+	// Connect to chain
+	client, err := ethclient.Dial(feed.RPCEndpoint)
+	if err != nil {
+		health.Error = fmt.Errorf("RPC connection failed: %w", err)
+		health.Status = "FAIL"
+		return health
+	}
+	defer client.Close()
+
+	// Parse contract address and ABI
+	feedAddress := common.HexToAddress(feed.Address)
+	contractABI, err := abi.JSON(strings.NewReader(aggregatorV3InterfaceABI))
+	if err != nil {
+		health.Error = fmt.Errorf("ABI parse failed: %w", err)
+		health.Status = "FAIL"
+		return health
+	}
+
+	// Get description
+	descResult, err := callContract(client, feedAddress, contractABI, "description")
+	if err != nil {
+		health.Error = fmt.Errorf("description() failed: %w", err)
+		health.Status = "FAIL"
+		return health
+	}
+	health.Description = descResult[0].(string)
+
+	// Get decimals
+	decimalsResult, err := callContract(client, feedAddress, contractABI, "decimals")
+	if err != nil {
+		health.Error = fmt.Errorf("decimals() failed: %w", err)
+		health.Status = "FAIL"
+		return health
+	}
+	health.Decimals = decimalsResult[0].(uint8)
+
+	// Get latest round data
+	roundData, err := callContract(client, feedAddress, contractABI, "latestRoundData")
+	if err != nil {
+		health.Error = fmt.Errorf("latestRoundData() failed: %w", err)
+		health.Status = "FAIL"
+		return health
+	}
+
+	health.RoundID = roundData[0].(*big.Int)
+	health.Answer = roundData[1].(*big.Int)
+	updatedAtTimestamp := roundData[3].(*big.Int)
+	health.UpdatedAt = time.Unix(updatedAtTimestamp.Int64(), 0)
+
+	// Calculate staleness
+	health.Staleness = time.Since(health.UpdatedAt)
+
+	// Determine status
+	if health.Staleness < OKThreshold {
+		health.Status = "OK"
+	} else if health.Staleness < WARNThreshold {
+		health.Status = "WARN"
+	} else {
+		health.Status = "FAIL"
+	}
+
+	return health
+}
+
+func callContract(client *ethclient.Client, address common.Address, contractABI abi.ABI, method string, args ...interface{}) ([]interface{}, error) {
+	data, err := contractABI.Pack(method, args...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to pack data: %w", err)
+	}
+
+	msg := ethereum.CallMsg{
+		To:   &address,
+		Data: data,
+	}
+
+	result, err := client.CallContract(context.Background(), msg, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to call contract: %w", err)
+	}
+
+	values, err := contractABI.Unpack(method, result)
+	if err != nil {
+		return nil, fmt.Errorf("failed to unpack result: %w", err)
+	}
+
+	return values, nil
+}
+
+func printHealthTable(results []FeedHealth) {
+	// Color printers
+	green := color.New(color.FgGreen).SprintFunc()
+	yellow := color.New(color.FgYellow).SprintFunc()
+	red := color.New(color.FgRed).SprintFunc()
+
+	// Table header
+	fmt.Println("╔════════════╦═══════════╦═══════════════╦══════════════╦══════════════╦════════╗")
+	fmt.Println("║   Chain    ║   Feed    ║   Description ║   Staleness  ║  Updated At  ║ Status ║")
+	fmt.Println("╠════════════╬═══════════╬═══════════════╬══════════════╬══════════════╬════════╣")
+
+	for _, health := range results {
+		chain := fmt.Sprintf("%-10s", health.Feed.Chain)
+		feedName := fmt.Sprintf("%-9s", health.Feed.Name)
+		
+		var description string
+		if health.Error != nil {
+			description = fmt.Sprintf("%-13s", "ERROR")
+		} else {
+			description = fmt.Sprintf("%-13s", truncate(health.Description, 13))
+		}
+
+		var staleness string
+		if health.Error != nil {
+			staleness = fmt.Sprintf("%-12s", "N/A")
+		} else {
+			staleness = fmt.Sprintf("%-12s", formatDuration(health.Staleness))
+		}
+
+		var updatedAt string
+		if health.Error != nil {
+			updatedAt = fmt.Sprintf("%-12s", "N/A")
+		} else {
+			updatedAt = fmt.Sprintf("%-12s", health.UpdatedAt.Format("15:04:05 MST"))
+		}
+
+		var status string
+		switch health.Status {
+		case "OK":
+			status = green("  OK  ")
+		case "WARN":
+			status = yellow(" WARN ")
+		case "FAIL":
+			status = red(" FAIL ")
+		default:
+			status = "UNKNOWN"
+		}
+
+		fmt.Printf("║ %s ║ %s ║ %s ║ %s ║ %s ║ %s ║\n",
+			chain, feedName, description, staleness, updatedAt, status)
+		
+		// Print error details if present
+		if health.Error != nil {
+			fmt.Printf("║            ║           ║ Error: %-54s ║\n",
+				truncate(health.Error.Error(), 54))
+		}
+	}
+
+	fmt.Println("╚════════════╩═══════════╩═══════════════╩══════════════╩══════════════╩════════╝")
+	
+	// Summary
+	okCount := 0
+	warnCount := 0
+	failCount := 0
+	
+	for _, health := range results {
+		switch health.Status {
+		case "OK":
+			okCount++
+		case "WARN":
+			warnCount++
+		case "FAIL":
+			failCount++
+		}
+	}
+	
+	fmt.Printf("\nSummary: %s OK, %s WARN, %s FAIL\n",
+		green(fmt.Sprintf("%d", okCount)),
+		yellow(fmt.Sprintf("%d", warnCount)),
+		red(fmt.Sprintf("%d", failCount)))
+	
+	fmt.Printf("Thresholds: OK < %s, WARN < %s, FAIL >= %s\n",
+		formatDuration(OKThreshold),
+		formatDuration(WARNThreshold),
+		formatDuration(WARNThreshold))
+}
+
+func formatDuration(d time.Duration) string {
+	if d < time.Minute {
+		return fmt.Sprintf("%ds", int(d.Seconds()))
+	}
+	if d < time.Hour {
+		return fmt.Sprintf("%dm", int(d.Minutes()))
+	}
+	return fmt.Sprintf("%dh%dm", int(d.Hours()), int(d.Minutes())%60)
+}
+
+func truncate(s string, maxLen int) string {
+	if len(s) <= maxLen {
+		return s
+	}
+	return s[:maxLen-3] + "..."
+}
