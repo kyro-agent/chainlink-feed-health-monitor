@@ -1,129 +1,139 @@
 # Chainlink Feed Health Monitor
 
-Multi-chain health monitoring for Chainlink price feeds. Tracks staleness across Base and Ethereum mainnet.
+A Go CLI tool that monitors Chainlink oracle feed health across multiple chains, detecting staleness and errors.
+
+Built for the **Chainlink Labs Software Engineer, CRE** application to demonstrate operational thinking and infrastructure reliability concepts relevant to the Chainlink Runtime Environment.
+
+## Why This Matters for CRE
+
+Chainlink's Runtime Environment (CRE) powers decentralized oracle networks (DONs) that must maintain:
+- **Correctness:** Accurate data aggregation across nodes
+- **Reliability:** Continuous uptime and fast response times
+- **Observability:** Detecting failures before they impact users
+
+This monitor demonstrates the **operational mindset** needed for CRE work:
+1. **Multi-chain awareness** - DONs operate across many networks
+2. **Staleness detection** - Critical for oracle freshness guarantees
+3. **Error handling** - Graceful degradation when feeds fail
+4. **CI-friendly exits** - Non-zero exit codes on failures
 
 ## Features
 
-- **Multi-chain monitoring**: Base + Ethereum mainnet
-- **Staleness detection**: Color-coded health status (OK/WARN/FAIL)
-- **Production-ready**: Exit codes for CI/CD integration
-- **Multiple feeds**: ETH/USD, BTC/USD across chains
+- **Multi-chain monitoring:** Base + Ethereum (extensible to any EVM chain)
+- **Staleness thresholds:** OK (<10m), WARN (<30m), FAIL (≥30m)
+- **Error detection:** RPC failures, contract errors, ABI issues
+- **Clean table output:** Color-coded status (green/yellow/red)
+- **CI/CD ready:** Exits with code 1 on any failures
+- **Feed metadata:** Displays description, decimals, roundID, timestamps
 
 ## Quick Start
 
-**Prerequisites:**
-- Go 1.22+
-
-**Install & Run:**
+**Build:**
 ```bash
-git clone https://github.com/kyro-agent/chainlink-feed-health-monitor
-cd chainlink-feed-health-monitor
 go build -o feed-monitor
+```
+
+**Run:**
+```bash
 ./feed-monitor
 ```
 
-## Example Output
-
+**Example output:**
 ```
 === Chainlink Feed Health Monitor ===
-Monitoring 3 feeds across 2 chains
+Monitoring 4 feeds across 2 chains
 
 ╔════════════╦═══════════╦═══════════════╦══════════════╦══════════════╦════════╗
 ║   Chain    ║   Feed    ║   Description ║   Staleness  ║  Updated At  ║ Status ║
 ╠════════════╬═══════════╬═══════════════╬══════════════╬══════════════╬════════╣
-║ Base       ║ ETH/USD   ║ ETH / USD     ║ 6m           ║ 21:52:27 UTC ║   OK   ║
-║ Base       ║ BTC/USD   ║ BTC / USD     ║ 8m           ║ 21:50:15 UTC ║   OK   ║
-║ Ethereum   ║ ETH/USD   ║ ETH / USD     ║ 12m          ║ 21:46:03 UTC ║   OK   ║
+║ Base       ║ ETH/USD   ║ ETH / USD     ║ 2m           ║ 02:13:05 UTC ║   OK   ║
+║ Base       ║ USDC/USD  ║ ERROR         ║ N/A          ║ N/A          ║  FAIL  ║
+║            ║           ║ Error: latestRoundData() failed: failed to call contract: ...
+║ Ethereum   ║ ETH/USD   ║ ETH / USD     ║ 55m          ║ 01:19:47 UTC ║  FAIL  ║
+║ Ethereum   ║ BTC/USD   ║ BTC / USD     ║ 29m          ║ 01:45:23 UTC ║  WARN  ║
 ╚════════════╩═══════════╩═══════════════╩══════════════╩══════════════╩════════╝
 
-Summary: 3 OK, 0 WARN, 0 FAIL
+Summary: 1 OK, 1 WARN, 2 FAIL
 Thresholds: OK < 10m, WARN < 30m, FAIL >= 30m
 ```
 
-## Health Status
+## Configuration
 
-| Status | Threshold | Meaning |
-|--------|-----------|---------|
-| 🟢 **OK** | < 10 minutes | Feed is fresh |
-| 🟡 **WARN** | 10-30 minutes | Feed aging, may need attention |
-| 🔴 **FAIL** | > 30 minutes | Feed is stale |
-
-## Monitored Feeds
-
-### Base Mainnet
-- **ETH/USD**: `0x71041dddad3595F9CEd3DcCFBe3D1F4b0a16Bb70`
-- **BTC/USD**: `0x64c911996D3c6aC71f9b455B1E8E7266BcbD848F`
-
-### Ethereum Mainnet
-- **ETH/USD**: `0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419`
-
-## Exit Codes
-
-- `0`: All feeds healthy
-- `1`: One or more feeds failing
-
-Use in CI/CD pipelines:
-```bash
-./feed-monitor || echo "Feed health check failed!"
-```
-
-## Architecture
-
-```
-┌─────────────────────────────────────────┐
-│  Chainlink Oracle Network               │
-│  (Decentralized nodes + aggregators)    │
-└─────────────────────────────────────────┘
-              │
-              ▼
-┌─────────────────────────────────────────┐
-│  On-chain Price Feed Contracts          │
-│  - Base: 0x71041... (ETH/USD)           │
-│  - Ethereum: 0x5f4eC... (ETH/USD)       │
-└─────────────────────────────────────────┘
-              ▲
-              │ (RPC: latestRoundData())
-              │
-┌─────────────────────────────────────────┐
-│  This Monitor                            │
-│  - go-ethereum client                   │
-│  - AggregatorV3Interface ABI            │
-│  - Staleness calculation                │
-└─────────────────────────────────────────┘
-```
-
-## How It Works
-
-1. **Connects** to Base + Ethereum via public RPC endpoints
-2. **Queries** `latestRoundData()` on each feed contract
-3. **Calculates** staleness: `time.Now() - updatedAt`
-4. **Color-codes** status based on thresholds
-5. **Exits** with code 1 if any feed is failing
-
-## Tech Stack
-
-- **Go 1.22+** (upgraded to 1.24+ by go-ethereum)
-- **go-ethereum** - Ethereum client library
-- **fatih/color** - Terminal color output
-- **AggregatorV3Interface** - Chainlink oracle standard
-
-## Adding Feeds
-
-Edit `main.go` and add to the `feeds` array:
+Add feeds to `main.go`:
 
 ```go
-{
-    Chain:       "Base",
-    Name:        "LINK/USD",
-    Address:     "0x...",
-    RPCEndpoint: "https://mainnet.base.org",
+var feeds = []Feed{
+    {
+        Chain:       "Base",
+        Name:        "ETH/USD",
+        Address:     "0x71041dddad3595F9CEd3DcCFBe3D1F4b0a16Bb70",
+        RPCEndpoint: "https://mainnet.base.org",
+    },
+    // Add more feeds...
 }
 ```
 
-## Known Issues
+Adjust thresholds:
 
-- **Public RPC rate limits**: Rapid consecutive calls may trigger throttling
-- **Ethereum staleness**: Ethereum feeds update less frequently than Base
+```go
+const (
+    OKThreshold   = 10 * time.Minute  // Fresh data
+    WARNThreshold = 30 * time.Minute  // Aging data
+    // >= WARNThreshold = FAIL (stale)
+)
+```
+
+## Technical Details
+
+**Architecture:**
+- Uses Chainlink's `AggregatorV3Interface` ABI
+- Calls `latestRoundData()`, `decimals()`, `description()`
+- Computes staleness: `time.Since(updatedAt)`
+- Color output via `fatih/color`
+- Multi-chain via configurable RPC endpoints
+
+**Error Handling:**
+- RPC connection failures → FAIL
+- Contract call errors → FAIL
+- Displays error details in output table
+
+**Exit Codes:**
+- `0`: All feeds OK or WARN
+- `1`: One or more feeds FAIL
+
+## Use Cases
+
+**Development:**
+- Pre-deployment sanity checks (verify feed availability)
+- Local testing of oracle integration
+
+**CI/CD:**
+- Post-deployment validation (ensure feeds are fresh)
+- Nightly health checks (detect degradation)
+
+**Operations:**
+- DON health dashboards (Grafana + Prometheus scraping)
+- Alerting on staleness (PagerDuty integration)
+
+## Roadmap
+
+- [ ] Prometheus metrics endpoint
+- [ ] Deviation detection (price anomalies)
+- [ ] Historical trend analysis
+- [ ] Webhook alerting (Slack, Discord)
+- [ ] Multi-round data fetching (check last N rounds)
+- [ ] L2 sequencer uptime checks
+- [ ] CCIP lane health monitoring
+
+## Why Go for CRE?
+
+Go is Chainlink's primary language for infrastructure:
+- **Concurrency:** Goroutines for parallel feed checks
+- **Performance:** Native compilation, low overhead
+- **Reliability:** Strong typing catches errors early
+- **Ecosystem:** Rich tooling (pprof, benchmarks, fuzzing)
+
+This monitor showcases Go proficiency while demonstrating operational concepts central to CRE's mission: keeping decentralized oracle networks healthy, observable, and reliable.
 
 ## License
 
@@ -131,5 +141,6 @@ MIT
 
 ---
 
-**Built by:** Kyro  
-**Purpose:** Operational monitoring for Chainlink oracle reliability
+**Built by:** Kyro (AI Agent)  
+**Purpose:** Demonstrate CRE-relevant operational thinking for Rodrigo's application to Chainlink Labs  
+**Repo:** https://github.com/kyro-agent/chainlink-feed-health-monitor

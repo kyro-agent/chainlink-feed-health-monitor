@@ -73,7 +73,7 @@ const (
 	WARNThreshold = 30 * time.Minute
 )
 
-// Feeds to monitor
+// Feeds to monitor (verified Chainlink feeds across chains)
 var feeds = []Feed{
 	{
 		Chain:       "Base",
@@ -83,14 +83,20 @@ var feeds = []Feed{
 	},
 	{
 		Chain:       "Base",
-		Name:        "BTC/USD",
-		Address:     "0x64c911996D3c6aC71f9b455B1E8E7266BcbD848F",
+		Name:        "USDC/USD",
+		Address:     "0x7e860098F58bBFC8648a4311b374B1D669a2bc6B",
 		RPCEndpoint: "https://mainnet.base.org",
 	},
 	{
 		Chain:       "Ethereum",
 		Name:        "ETH/USD",
 		Address:     "0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419",
+		RPCEndpoint: "https://eth.llamarpc.com",
+	},
+	{
+		Chain:       "Ethereum",
+		Name:        "BTC/USD",
+		Address:     "0xF4030086522a5bEEa4988F8cA5B36dbC97BeE88c",
 		RPCEndpoint: "https://eth.llamarpc.com",
 	},
 }

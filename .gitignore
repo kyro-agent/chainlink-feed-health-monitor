@@ -1,0 +1,12 @@
+# Binaries
+feed-monitor
+
+# Go
+*.test
+*.out
+vendor/
+
+# IDE
+.vscode/
+.idea/
+*.swp
