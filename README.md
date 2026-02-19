@@ -4,6 +4,8 @@ A Go CLI tool that monitors Chainlink oracle feed health across multiple chains,
 
 Built for the **Chainlink Labs Software Engineer, CRE** application to demonstrate operational thinking and infrastructure reliability concepts relevant to the Chainlink Runtime Environment.
 
+**Note:** This is a demonstration project to showcase CRE-relevant concepts. It is **not production-ready** and should be thoroughly tested, audited, and hardened before use in any production environment.
+
 ## Why This Matters for CRE
 
 Chainlink's Runtime Environment (CRE) powers decentralized oracle networks (DONs) that must maintain:
@@ -16,6 +18,17 @@ This monitor demonstrates the **operational mindset** needed for CRE work:
 2. **Staleness detection** - Critical for oracle freshness guarantees
 3. **Error handling** - Graceful degradation when feeds fail
 4. **CI-friendly exits** - Non-zero exit codes on failures
+
+## Safety Checks Implemented
+
+This monitor includes several safety validations recommended by Chainlink:
+
+1. **Stale Data Detection** - Verifies `answeredInRound >= roundId` to catch stale oracle responses
+2. **Answer Validation** - Ensures price data is positive (`answer > 0`)
+3. **L2 Sequencer Uptime Check** - Checks Base L2 sequencer status before querying Base feeds (prevents using stale data during sequencer downtime)
+4. **Timeout Protection** - 30-second context timeout on all RPC calls to prevent hanging
+5. **Parallel Execution** - Uses goroutines with proper synchronization for concurrent feed checks
+6. **Configurable RPC Endpoints** - Environment variable support (`BASE_RPC_URL`, `ETH_RPC_URL`) for custom RPC providers
 
 ## Features
 

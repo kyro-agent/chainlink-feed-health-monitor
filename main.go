@@ -6,6 +6,7 @@ import (
 	"math/big"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ethereum/go-ethereum"
@@ -71,7 +72,11 @@ const aggregatorV3InterfaceABI = `[
 const (
 	OKThreshold   = 10 * time.Minute
 	WARNThreshold = 30 * time.Minute
+	RPCTimeout    = 30 * time.Second
 )
+
+// L2 Sequencer Uptime Feed address on Base
+const BaseSequencerUptimeFeed = "0xBCF85224fc0756B9Fa45aA7892530B47e10b6433"
 
 // Feeds to monitor (verified Chainlink feeds across chains)
 var feeds = []Feed{
@@ -79,43 +84,88 @@ var feeds = []Feed{
 		Chain:       "Base",
 		Name:        "ETH/USD",
 		Address:     "0x71041dddad3595F9CEd3DcCFBe3D1F4b0a16Bb70",
-		RPCEndpoint: "https://mainnet.base.org",
+		RPCEndpoint: getEnvOrDefault("BASE_RPC_URL", "https://mainnet.base.org"),
 	},
 	{
 		Chain:       "Base",
 		Name:        "USDC/USD",
 		Address:     "0x7e860098F58bBFC8648a4311b374B1D669a2bc6B",
-		RPCEndpoint: "https://mainnet.base.org",
+		RPCEndpoint: getEnvOrDefault("BASE_RPC_URL", "https://mainnet.base.org"),
 	},
 	{
 		Chain:       "Ethereum",
 		Name:        "ETH/USD",
 		Address:     "0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419",
-		RPCEndpoint: "https://eth.llamarpc.com",
+		RPCEndpoint: getEnvOrDefault("ETH_RPC_URL", "https://eth.llamarpc.com"),
 	},
 	{
 		Chain:       "Ethereum",
 		Name:        "BTC/USD",
 		Address:     "0xF4030086522a5bEEa4988F8cA5B36dbC97BeE88c",
-		RPCEndpoint: "https://eth.llamarpc.com",
+		RPCEndpoint: getEnvOrDefault("ETH_RPC_URL", "https://eth.llamarpc.com"),
 	},
+}
+
+func getEnvOrDefault(key, defaultValue string) string {
+	if value := os.Getenv(key); value != "" {
+		return value
+	}
+	return defaultValue
 }
 
 func main() {
 	fmt.Println("=== Chainlink Feed Health Monitor ===")
 	fmt.Printf("Monitoring %d feeds across %d chains\n\n", len(feeds), 2)
 
+	// Check Base L2 sequencer uptime before checking Base feeds
+	baseSequencerDown := false
+	if hasBaseFeeds() {
+		fmt.Println("Checking Base L2 Sequencer Uptime Feed...")
+		sequencerDown, err := checkBaseSequencerUptime()
+		if err != nil {
+			fmt.Printf("Warning: Failed to check Base sequencer uptime: %v\n", err)
+		} else if sequencerDown {
+			baseSequencerDown = true
+			fmt.Println("⚠️  Base L2 Sequencer is DOWN - all Base feeds will be marked as FAIL")
+		} else {
+			fmt.Println("✓ Base L2 Sequencer is UP")
+		}
+		fmt.Println()
+	}
+
+	// Use goroutines and WaitGroup for parallel feed checks
+	var wg sync.WaitGroup
+	var mu sync.Mutex
 	results := make([]FeedHealth, 0, len(feeds))
 	hasFailures := false
 
 	for _, feed := range feeds {
-		health := checkFeedHealth(feed)
-		results = append(results, health)
-		
-		if health.Status == "FAIL" {
-			hasFailures = true
-		}
+		wg.Add(1)
+		go func(f Feed) {
+			defer wg.Done()
+
+			var health FeedHealth
+			// If Base sequencer is down, mark all Base feeds as FAIL
+			if f.Chain == "Base" && baseSequencerDown {
+				health = FeedHealth{
+					Feed:   f,
+					Status: "FAIL",
+					Error:  fmt.Errorf("Base L2 sequencer is down"),
+				}
+			} else {
+				health = checkFeedHealth(f)
+			}
+
+			mu.Lock()
+			results = append(results, health)
+			if health.Status == "FAIL" {
+				hasFailures = true
+			}
+			mu.Unlock()
+		}(feed)
 	}
+
+	wg.Wait()
 
 	// Print results table
 	printHealthTable(results)
@@ -126,11 +176,53 @@ func main() {
 	}
 }
 
+func hasBaseFeeds() bool {
+	for _, feed := range feeds {
+		if feed.Chain == "Base" {
+			return true
+		}
+	}
+	return false
+}
+
+func checkBaseSequencerUptime() (bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), RPCTimeout)
+	defer cancel()
+
+	// Connect to Base RPC
+	baseRPC := getEnvOrDefault("BASE_RPC_URL", "https://mainnet.base.org")
+	client, err := ethclient.DialContext(ctx, baseRPC)
+	if err != nil {
+		return false, fmt.Errorf("RPC connection failed: %w", err)
+	}
+	defer client.Close()
+
+	// Parse contract address and ABI
+	feedAddress := common.HexToAddress(BaseSequencerUptimeFeed)
+	contractABI, err := abi.JSON(strings.NewReader(aggregatorV3InterfaceABI))
+	if err != nil {
+		return false, fmt.Errorf("ABI parse failed: %w", err)
+	}
+
+	// Get latest round data
+	roundData, err := callContract(ctx, client, feedAddress, contractABI, "latestRoundData")
+	if err != nil {
+		return false, fmt.Errorf("latestRoundData() failed: %w", err)
+	}
+
+	answer := roundData[1].(*big.Int)
+	// If answer != 0, sequencer is down
+	return answer.Cmp(big.NewInt(0)) != 0, nil
+}
+
 func checkFeedHealth(feed Feed) FeedHealth {
 	health := FeedHealth{Feed: feed}
 
+	ctx, cancel := context.WithTimeout(context.Background(), RPCTimeout)
+	defer cancel()
+
 	// Connect to chain
-	client, err := ethclient.Dial(feed.RPCEndpoint)
+	client, err := ethclient.DialContext(ctx, feed.RPCEndpoint)
 	if err != nil {
 		health.Error = fmt.Errorf("RPC connection failed: %w", err)
 		health.Status = "FAIL"
@@ -148,7 +240,7 @@ func checkFeedHealth(feed Feed) FeedHealth {
 	}
 
 	// Get description
-	descResult, err := callContract(client, feedAddress, contractABI, "description")
+	descResult, err := callContract(ctx, client, feedAddress, contractABI, "description")
 	if err != nil {
 		health.Error = fmt.Errorf("description() failed: %w", err)
 		health.Status = "FAIL"
@@ -157,7 +249,7 @@ func checkFeedHealth(feed Feed) FeedHealth {
 	health.Description = descResult[0].(string)
 
 	// Get decimals
-	decimalsResult, err := callContract(client, feedAddress, contractABI, "decimals")
+	decimalsResult, err := callContract(ctx, client, feedAddress, contractABI, "decimals")
 	if err != nil {
 		health.Error = fmt.Errorf("decimals() failed: %w", err)
 		health.Status = "FAIL"
@@ -166,7 +258,7 @@ func checkFeedHealth(feed Feed) FeedHealth {
 	health.Decimals = decimalsResult[0].(uint8)
 
 	// Get latest round data
-	roundData, err := callContract(client, feedAddress, contractABI, "latestRoundData")
+	roundData, err := callContract(ctx, client, feedAddress, contractABI, "latestRoundData")
 	if err != nil {
 		health.Error = fmt.Errorf("latestRoundData() failed: %w", err)
 		health.Status = "FAIL"
@@ -176,12 +268,27 @@ func checkFeedHealth(feed Feed) FeedHealth {
 	health.RoundID = roundData[0].(*big.Int)
 	health.Answer = roundData[1].(*big.Int)
 	updatedAtTimestamp := roundData[3].(*big.Int)
+	answeredInRound := roundData[4].(*big.Int)
 	health.UpdatedAt = time.Unix(updatedAtTimestamp.Int64(), 0)
+
+	// Validate answer is positive
+	if health.Answer.Cmp(big.NewInt(0)) <= 0 {
+		health.Error = fmt.Errorf("invalid price")
+		health.Status = "FAIL"
+		return health
+	}
+
+	// Check for stale data: answeredInRound should be >= roundId
+	if answeredInRound.Cmp(health.RoundID) < 0 {
+		health.Error = fmt.Errorf("stale data: answeredInRound < roundId")
+		health.Status = "FAIL"
+		return health
+	}
 
 	// Calculate staleness
 	health.Staleness = time.Since(health.UpdatedAt)
 
-	// Determine status
+	// Determine status based on staleness
 	if health.Staleness < OKThreshold {
 		health.Status = "OK"
 	} else if health.Staleness < WARNThreshold {
@@ -193,7 +300,7 @@ func checkFeedHealth(feed Feed) FeedHealth {
 	return health
 }
 
-func callContract(client *ethclient.Client, address common.Address, contractABI abi.ABI, method string, args ...interface{}) ([]interface{}, error) {
+func callContract(ctx context.Context, client *ethclient.Client, address common.Address, contractABI abi.ABI, method string, args ...interface{}) ([]interface{}, error) {
 	data, err := contractABI.Pack(method, args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to pack data: %w", err)
@@ -204,7 +311,7 @@ func callContract(client *ethclient.Client, address common.Address, contractABI 
 		Data: data,
 	}
 
-	result, err := client.CallContract(context.Background(), msg, nil)
+	result, err := client.CallContract(ctx, msg, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to call contract: %w", err)
 	}
@@ -231,7 +338,7 @@ func printHealthTable(results []FeedHealth) {
 	for _, health := range results {
 		chain := fmt.Sprintf("%-10s", health.Feed.Chain)
 		feedName := fmt.Sprintf("%-9s", health.Feed.Name)
-		
+
 		var description string
 		if health.Error != nil {
 			description = fmt.Sprintf("%-13s", "ERROR")
@@ -267,7 +374,7 @@ func printHealthTable(results []FeedHealth) {
 
 		fmt.Printf("║ %s ║ %s ║ %s ║ %s ║ %s ║ %s ║\n",
 			chain, feedName, description, staleness, updatedAt, status)
-		
+
 		// Print error details if present
 		if health.Error != nil {
 			fmt.Printf("║            ║           ║ Error: %-54s ║\n",
@@ -276,12 +383,12 @@ func printHealthTable(results []FeedHealth) {
 	}
 
 	fmt.Println("╚════════════╩═══════════╩═══════════════╩══════════════╩══════════════╩════════╝")
-	
+
 	// Summary
 	okCount := 0
 	warnCount := 0
 	failCount := 0
-	
+
 	for _, health := range results {
 		switch health.Status {
 		case "OK":
@@ -292,12 +399,12 @@ func printHealthTable(results []FeedHealth) {
 			failCount++
 		}
 	}
-	
+
 	fmt.Printf("\nSummary: %s OK, %s WARN, %s FAIL\n",
 		green(fmt.Sprintf("%d", okCount)),
 		yellow(fmt.Sprintf("%d", warnCount)),
 		red(fmt.Sprintf("%d", failCount)))
-	
+
 	fmt.Printf("Thresholds: OK < %s, WARN < %s, FAIL >= %s\n",
 		formatDuration(OKThreshold),
 		formatDuration(WARNThreshold),
