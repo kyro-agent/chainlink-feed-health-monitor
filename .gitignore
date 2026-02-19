@@ -1,5 +1,6 @@
 # Binaries
 feed-monitor
+feed-monitor-*
 
 # Go
 *.test
@@ -10,5 +11,8 @@ vendor/
 .vscode/
 .idea/
 *.swp
+
+# Generated docs
 EXECUTIVE_SUMMARY.md
 REVIEW_REPORT.md
+CRE-RESEARCH.md
