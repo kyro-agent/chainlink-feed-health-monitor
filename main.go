@@ -14,6 +14,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/fatih/color"
+	"github.com/joho/godotenv"
 )
 
 // Feed represents a Chainlink price feed to monitor
@@ -22,6 +23,10 @@ type Feed struct {
 	Name        string
 	Address     string
 	RPCEndpoint string
+	// Heartbeat is the expected maximum update interval for this feed.
+	// If 0, defaults to WARNThreshold. Set to the feed's actual Chainlink
+	// heartbeat (e.g. 24h for USDC/USD stablecoins).
+	Heartbeat time.Duration
 }
 
 // FeedHealth represents the health status of a feed
@@ -78,32 +83,37 @@ const (
 // L2 Sequencer Uptime Feed address on Base
 const BaseSequencerUptimeFeed = "0xBCF85224fc0756B9Fa45aA7892530B47e10b6433"
 
-// Feeds to monitor (verified Chainlink feeds across chains)
-var feeds = []Feed{
-	{
-		Chain:       "Base",
-		Name:        "ETH/USD",
-		Address:     "0x71041dddad3595F9CEd3DcCFBe3D1F4b0a16Bb70",
-		RPCEndpoint: getEnvOrDefault("BASE_RPC_URL", "https://mainnet.base.org"),
-	},
-	{
-		Chain:       "Base",
-		Name:        "USDC/USD",
-		Address:     "0x7e860098F58bBFC8648a4311b374B1D669a2bc6B",
-		RPCEndpoint: getEnvOrDefault("BASE_RPC_URL", "https://mainnet.base.org"),
-	},
-	{
-		Chain:       "Ethereum",
-		Name:        "ETH/USD",
-		Address:     "0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419",
-		RPCEndpoint: getEnvOrDefault("ETH_RPC_URL", "https://eth.llamarpc.com"),
-	},
-	{
-		Chain:       "Ethereum",
-		Name:        "BTC/USD",
-		Address:     "0xF4030086522a5bEEa4988F8cA5B36dbC97BeE88c",
-		RPCEndpoint: getEnvOrDefault("ETH_RPC_URL", "https://eth.llamarpc.com"),
-	},
+// Feeds to monitor — populated in initFeeds() after .env is loaded
+var feeds []Feed
+
+func initFeeds() {
+	feeds = []Feed{
+		{
+			Chain:       "Base",
+			Name:        "ETH/USD",
+			Address:     "0x71041dddad3595F9CEd3DcCFBe3D1F4b0a16Bb70",
+			RPCEndpoint: getEnvOrDefault("BASE_RPC_URL", "https://mainnet.base.org"),
+		},
+		{
+			Chain:       "Base",
+			Name:        "USDC/USD",
+			Address:     "0x7e860098F58bBFC8648a4311b374B1D669a2bc6B",
+			RPCEndpoint: getEnvOrDefault("BASE_RPC_URL", "https://mainnet.base.org"),
+			Heartbeat:   24 * time.Hour, // Stablecoin: Chainlink updates every 24h or 0.5% deviation
+		},
+		{
+			Chain:       "Ethereum",
+			Name:        "ETH/USD",
+			Address:     "0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419",
+			RPCEndpoint: getEnvOrDefault("ETH_RPC_URL", "https://eth.llamarpc.com"),
+		},
+		{
+			Chain:       "Ethereum",
+			Name:        "BTC/USD",
+			Address:     "0xF4030086522a5bEEa4988F8cA5B36dbC97BeE88c",
+			RPCEndpoint: getEnvOrDefault("ETH_RPC_URL", "https://eth.llamarpc.com"),
+		},
+	}
 }
 
 func getEnvOrDefault(key, defaultValue string) string {
@@ -114,6 +124,10 @@ func getEnvOrDefault(key, defaultValue string) string {
 }
 
 func main() {
+	// Load .env file if present (ignored if missing)
+	_ = godotenv.Load()
+	initFeeds()
+
 	fmt.Println("=== Chainlink Feed Health Monitor ===")
 	fmt.Printf("Monitoring %d feeds across %d chains\n\n", len(feeds), 2)
 
@@ -288,13 +302,30 @@ func checkFeedHealth(feed Feed) FeedHealth {
 	// Calculate staleness
 	health.Staleness = time.Since(health.UpdatedAt)
 
-	// Determine status based on staleness
-	if health.Staleness < OKThreshold {
-		health.Status = "OK"
-	} else if health.Staleness < WARNThreshold {
-		health.Status = "WARN"
+	// Determine status based on staleness.
+	// Use feed-specific heartbeat if set; otherwise fall back to global thresholds.
+	warnThreshold := WARNThreshold
+	if feed.Heartbeat > 0 {
+		// WARN at 90% of heartbeat, FAIL at 110% (allows for minor delays)
+		warnThreshold = time.Duration(float64(feed.Heartbeat) * 0.9)
+		failThreshold := time.Duration(float64(feed.Heartbeat) * 1.1)
+		if health.Staleness < OKThreshold {
+			health.Status = "OK"
+		} else if health.Staleness < warnThreshold {
+			health.Status = "OK"
+		} else if health.Staleness < failThreshold {
+			health.Status = "WARN"
+		} else {
+			health.Status = "FAIL"
+		}
 	} else {
-		health.Status = "FAIL"
+		if health.Staleness < OKThreshold {
+			health.Status = "OK"
+		} else if health.Staleness < warnThreshold {
+			health.Status = "WARN"
+		} else {
+			health.Status = "FAIL"
+		}
 	}
 
 	return health
